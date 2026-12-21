@@ -1,3 +1,5 @@
+import { remoteMcpModule } from './modules/mcp/remote.ts';
+import { mcpSettingsModule } from './modules/mcp/settings.ts';
 import { mcpToolModule, mcpReviewModule } from './modules/mcp/index.ts';
 import { Elysia } from 'elysia';
 import { swagger } from '@elysiajs/swagger';
@@ -98,7 +100,7 @@ const app = (
       };
     }
 
-    logger.error(new URL(request.url).pathname.startsWith('/api/mcp-')
+    logger.error((/^(?:\/mcp$|\/api\/mcp-)/).test(new URL(request.url).pathname)
       ? { kind: error instanceof Error ? error.name : 'unknown' } : error, 'Unhandled error');
     set.status = 500;
     return {
@@ -111,6 +113,7 @@ const app = (
     version: '1.0.0',
     ...(config.swaggerEnabled ? { docs: '/swagger' as const } : {}),
   }))
+  .use(remoteMcpModule)
   .group('/api', (app) =>
     app
       .use(authModule)
@@ -123,7 +126,8 @@ const app = (
       .use(allocationModule)
       .use(dashboardModule)
       .use(mcpToolModule)
-      .use(mcpReviewModule),
+      .use(mcpReviewModule)
+      .use(mcpSettingsModule),
   )
   .listen({
     port: config.port,
