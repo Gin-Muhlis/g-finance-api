@@ -36,7 +36,9 @@ export const loggerMiddleware = new Elysia({ name: 'logger' })
       {
         method: request.method,
         path: url.pathname,
-        error: error instanceof Error ? error.message : 'unknown error',
+        error: url.pathname.startsWith('/api/mcp-')
+          ? 'MCP request failed'
+          : error instanceof Error ? error.message : 'unknown error',
       },
       `Error: ${request.method} ${url.pathname}`,
     );

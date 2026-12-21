@@ -309,56 +309,71 @@ export async function getTransaction(transactionId: string, userId: string) {
   return findTransactionOrFail(transactionId, userId);
 }
 
-export async function createTransaction(
-  userId: string,
-  data: {
-    walletId: string;
-    categoryId: string;
-    type: TransactionType;
-    amount: string;
-    description?: string;
-    transactionDate: string;
-  },
+export type CreateTransactionInput = {
+  walletId: string;
+  categoryId: string;
+  type: TransactionType;
+  amount: string;
+  description?: string;
+  transactionDate: string;
+};
+
+export function validateTransactionInput(data: CreateTransactionInput) {
+  const date = new Date(data.transactionDate + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data.transactionDate)
+    || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== data.transactionDate
+    || data.transactionDate.startsWith('0000-')) {
+    throw new ValidationError('Invalid transaction date');
+  }
+  if (!/^\d{1,13}(\.\d{1,2})?$/.test(data.amount) || Number(data.amount) <= 0) {
+    throw new ValidationError('Amount must be positive with up to 13 integer digits and 2 decimal places');
+  }
+  if (!['income', 'expense'].includes(data.type) || (data.description?.length ?? 0) > 500) {
+    throw new ValidationError('Invalid transaction details');
+  }
+}
+
+export async function resolveTransactionSelection(
+  userId: string, data: CreateTransactionInput, client: DbOrTransaction, lock = false,
 ) {
-  return await db.transaction(async (tx) => {
-    const wallet = await tx.query.wallets.findFirst({
-      where: and(
-        eq(wallets.id, data.walletId),
-        eq(wallets.userId, userId),
-        isNull(wallets.deletedAt),
-      ),
-    });
-    if (!wallet) {
-      throw new ValidationError('Invalid wallet');
-    }
+  validateTransactionInput(data);
+  const walletQuery = client.select().from(wallets).where(and(
+    eq(wallets.id, data.walletId), eq(wallets.userId, userId),
+    eq(wallets.isActive, true), isNull(wallets.deletedAt),
+  )).limit(1);
+  const [wallet] = await (lock ? walletQuery.for('update') : walletQuery);
+  if (!wallet) throw new ValidationError('Invalid wallet');
+  const categoryQuery = client.select().from(categories).where(and(
+    eq(categories.id, data.categoryId), eq(categories.userId, userId),
+    eq(categories.type, data.type), isNull(categories.deletedAt),
+  )).limit(1);
+  const [category] = await (lock ? categoryQuery.for('share') : categoryQuery);
+  if (!category) throw new ValidationError('Invalid category for transaction type');
+  return { wallet, category };
+}
 
-    const category = await validateTransactionCategory(
-      userId,
-      data.categoryId,
-      data.type,
-      tx,
-    );
+export async function createTransactionInTransaction(
+  userId: string, data: CreateTransactionInput, tx: Exclude<DbOrTransaction, typeof db>,
+  expected?: { walletName: string; currency: string; categoryName: string },
+) {
+  const { wallet, category } = await resolveTransactionSelection(userId, data, tx, true);
+  if (expected && (wallet.name !== expected.walletName || wallet.currency !== expected.currency
+    || category.name !== expected.categoryName)) {
+    throw new ValidationError('Wallet or category changed; create a new draft');
+  }
+  const [createdTransaction] = await tx.insert(transactions).values({
+    userId, walletId: data.walletId, categoryId: data.categoryId, type: data.type,
+    amount: data.amount, transactionDate: data.transactionDate,
+    walletName: wallet.name, categoryName: category.name,
+    description: data.description ?? null,
+  }).returning();
 
-    const [createdTransaction] = await tx
-      .insert(transactions)
-      .values({
-        userId,
-        walletId: data.walletId,
-        categoryId: data.categoryId,
-        walletName: wallet.name,
-        categoryName: category.name,
-        type: data.type,
-        amount: data.amount,
-        description: data.description ?? null,
-        transactionDate: data.transactionDate,
-      })
-      .returning();
+  await recalculateWalletBalance(data.walletId, tx);
+  return { ...createdTransaction!, transactionAttachments: [] };
+}
 
-    // Saldo = balanceBaseline + net transaksi; transaksi baru sudah terhitung dalam DB yang sama.
-    await recalculateWalletBalance(data.walletId, tx);
-
-    return { ...createdTransaction!, transactionAttachments: [] };
-  });
+export async function createTransaction(userId: string, data: CreateTransactionInput) {
+  return db.transaction((tx) => createTransactionInTransaction(userId, data, tx));
 }
 
 /**
