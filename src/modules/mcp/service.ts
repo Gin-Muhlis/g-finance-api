@@ -12,6 +12,8 @@ type Connection = typeof mcpConnections.$inferSelect;
 type Draft = typeof mcpDrafts.$inferSelect;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 const minute = 60_000;
+const draftLifetime = 24 * 60 * minute;
+const draftRateWindow = 15 * minute;
 
 export const hashToken = (secret: string) => createHash('sha256').update(secret).digest('hex');
 
@@ -80,8 +82,14 @@ async function lockConnection(tx: Tx, id: string) {
   return row;
 }
 
+function allowsDraftReview(connection: Connection | undefined): boolean {
+  // A signed-in owner may still review a draft after the separate AI token expires.
+  // Explicit revocation, unlike normal token expiry, blocks pending drafts.
+  return Boolean(connection?.canDraft && !connection.revokedAt);
+}
+
 function canDraftNow(connection: Connection | undefined): boolean {
-  return Boolean(connection?.canDraft && !connection.revokedAt && connection.expiresAt > new Date());
+  return Boolean(connection && allowsDraftReview(connection) && connection.expiresAt > new Date());
 }
 
 export async function createDraft(connection: Connection, input: DraftInput, webOrigin: string) {
@@ -89,15 +97,16 @@ export async function createDraft(connection: Connection, input: DraftInput, web
     const locked = await lockConnection(tx, connection.id);
     if (!canDraftNow(locked)) throw new ForbiddenError('Draft permission required');
     const now = new Date();
-    // Drafts live for 15 minutes; cap creation to 20 per connection in that window.
+    // Derive creation time from the fixed lifetime to keep the existing rate window.
+    const rateCutoff = new Date(now.getTime() + draftLifetime - draftRateWindow);
     const [recent] = await tx.select({ total: count() }).from(mcpDrafts).where(and(
-      eq(mcpDrafts.connectionId, connection.id), gt(mcpDrafts.expiresAt, now)));
+      eq(mcpDrafts.connectionId, connection.id), gt(mcpDrafts.expiresAt, rateCutoff)));
     if ((recent?.total ?? 0) >= 20) throw new AppError('Draft limit reached; try again later', 429, 'DRAFT_LIMIT');
     const { wallet, category } = await resolveTransactionSelection(connection.userId, input, tx);
     const [draft] = await tx.insert(mcpDrafts).values({
       userId: connection.userId, connectionId: connection.id, input,
       walletName: wallet.name, currency: wallet.currency, categoryName: category.name,
-      expiresAt: new Date(now.getTime() + 15 * minute),
+      expiresAt: new Date(now.getTime() + draftLifetime),
     }).returning();
     return { ...detail(draft!, true), reviewUrl: new URL('/app/mcp-drafts/' + draft!.id, webOrigin).href };
   });
@@ -109,7 +118,7 @@ export async function readStatus(connection: Connection, id: string) {
     eq(mcpDrafts.id, id), eq(mcpDrafts.userId, connection.userId), eq(mcpDrafts.connectionId, connection.id),
   )).limit(1);
   if (!row) throw new NotFoundError('Draft');
-  return status(row, canDraftNow(connection));
+  return status(row, allowsDraftReview(connection));
 }
 
 export async function readDraft(userId: string, id: string) {
@@ -117,7 +126,7 @@ export async function readDraft(userId: string, id: string) {
     .from(mcpDrafts).innerJoin(mcpConnections, eq(mcpDrafts.connectionId, mcpConnections.id))
     .where(and(eq(mcpDrafts.userId, userId), eq(mcpDrafts.id, id))).limit(1);
   if (!result) throw new NotFoundError('Draft');
-  return detail(result.draft, canDraftNow(result.connection));
+  return detail(result.draft, allowsDraftReview(result.connection));
 }
 
 export async function finishDraft(userId: string, id: string, action: 'save' | 'cancel') {
@@ -140,7 +149,7 @@ export async function finishDraft(userId: string, id: string, action: 'save' | '
       return status({ ...row, cancelledAt: now }, true);
     }
     const connection = await lockConnection(tx, row.connectionId);
-    if (!canDraftNow(connection) || row.expiresAt <= new Date()) {
+    if (!allowsDraftReview(connection) || row.expiresAt <= new Date()) {
       throw new ConflictError('Draft expired or connection revoked');
     }
     const transaction = await createTransactionInTransaction(userId, row.input, tx, row);

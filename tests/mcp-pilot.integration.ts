@@ -146,3 +146,38 @@ test('disabled wallet and revoked connection stop an existing draft', async () =
   expect((await review(id, webA, 'confirm')).status).toBe(409);
   expect((await wallet()).balance).toBe('70000.50');
 });
+
+test('24-hour draft outlives token expiry and older drafts do not consume the short rate window', async () => {
+  const owner = await authenticate(A, false, true);
+  const issuedAt = Date.now();
+  const first = await tool('draft_transaction', { ...input, amount: '1000' }, owner.token);
+  expect(first.status).toBe(200);
+  const id = first.body.id as string;
+  const ttlMs = Date.parse(first.body.expiresAt as string) - issuedAt;
+  expect(ttlMs).toBeGreaterThanOrEqual(24 * 60 * 60_000);
+  expect(ttlMs).toBeLessThan(24 * 60 * 60_000 + 10_000);
+
+  // Seed enough still-valid, earlier drafts to exceed the limit if it used the whole day.
+  const [row] = await db.select().from(mcpDrafts).where(eq(mcpDrafts.id, id));
+  await db.insert(mcpDrafts).values(Array.from({ length: 20 }, () => ({
+    userId: A, connectionId: owner.id, input: row!.input, walletName: row!.walletName,
+    categoryName: row!.categoryName, currency: row!.currency,
+    expiresAt: new Date(issuedAt + 8 * 60 * 60_000),
+  })));
+  expect((await tool('draft_transaction', input, owner.token)).status).toBe(200);
+
+  await db.insert(mcpDrafts).values(Array.from({ length: 18 }, () => ({
+    userId: A, connectionId: owner.id, input: row!.input, walletName: row!.walletName,
+    categoryName: row!.categoryName, currency: row!.currency, expiresAt: row!.expiresAt,
+  })));
+  expect((await tool('draft_transaction', input, owner.token)).status).toBe(429);
+
+  // Test review when the draft is already hours old and the separate AI token is expired.
+  await db.update(mcpDrafts).set({ expiresAt: new Date(issuedAt + 8 * 60 * 60_000) }).where(eq(mcpDrafts.id, id));
+  await db.update(mcpConnections).set({ expiresAt: new Date(0) }).where(eq(mcpConnections.id, owner.id));
+  expect((await tool('list_wallets', {}, owner.token)).status).toBe(401);
+  expect((await review(id)).body.status).toBe('pending');
+  const before = Number((await wallet()).balance);
+  expect((await review(id, webA, 'confirm')).body.status).toBe('saved');
+  expect(Number((await wallet()).balance)).toBe(before - 1000);
+});
