@@ -1,3 +1,4 @@
+import { mcpToolModule, mcpReviewModule } from './modules/mcp/index.ts';
 import { Elysia } from 'elysia';
 import { swagger } from '@elysiajs/swagger';
 import { cors } from '@elysiajs/cors';
@@ -69,7 +70,7 @@ const app = (
     : appWithCors
 )
   .use(loggerMiddleware)
-  .onError(({ error, set }) => {
+  .onError(({ error, set, request }) => {
     if (error instanceof AppError) {
       set.status = error.statusCode;
       return {
@@ -97,7 +98,8 @@ const app = (
       };
     }
 
-    logger.error(error, 'Unhandled error');
+    logger.error(new URL(request.url).pathname.startsWith('/api/mcp-')
+      ? { kind: error instanceof Error ? error.name : 'unknown' } : error, 'Unhandled error');
     set.status = 500;
     return {
       error: 'INTERNAL_SERVER_ERROR',
@@ -119,7 +121,9 @@ const app = (
       .use(budgetModule)
       .use(bucketModule)
       .use(allocationModule)
-      .use(dashboardModule),
+      .use(dashboardModule)
+      .use(mcpToolModule)
+      .use(mcpReviewModule),
   )
   .listen({
     port: config.port,

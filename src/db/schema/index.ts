@@ -19,3 +19,5 @@ export {
   budgetItemsRelations,
   bucketsRelations,
 } from './relations.ts';
+
+export { mcpConnections, mcpDrafts } from './mcp.ts';
