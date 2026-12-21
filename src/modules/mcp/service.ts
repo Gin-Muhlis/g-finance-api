@@ -1,8 +1,8 @@
 import { and, asc, desc, eq, gt, gte, isNull, lte, or, count } from 'drizzle-orm';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { db } from '../../common/database.ts';
 import { AppError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError, ValidationError } from '../../common/errors.ts';
-import { categories, mcpConnections, mcpDrafts, transactions, wallets } from '../../db/schema/index.ts';
+import { categories, mcpConnections, mcpDrafts, transactions, users, wallets } from '../../db/schema/index.ts';
 import type { DraftInput } from '../../db/schema/mcp.ts';
 import { createTransactionInTransaction, resolveTransactionSelection } from '../transaction/service.ts';
 import type { transactionList } from './contracts.ts';
@@ -17,10 +17,10 @@ const draftRateWindow = 15 * minute;
 
 export const hashToken = (secret: string) => createHash('sha256').update(secret).digest('hex');
 
-export async function connectionFor(token: string | undefined) {
+export async function connectionFor(token: string | undefined, remote = false) {
   if (!token || !/^Bearer gfm_[0-9a-f]{64}$/.test(token)) throw new UnauthorizedError();
   const [connection] = await db.select().from(mcpConnections).where(and(
-    eq(mcpConnections.tokenHash, hashToken(token.slice(7))),
+    eq(mcpConnections.tokenHash, hashToken(token.slice(7))), eq(mcpConnections.remote, remote),
     isNull(mcpConnections.revokedAt), gt(mcpConnections.expiresAt, new Date()),
   )).limit(1);
   if (!connection) throw new UnauthorizedError();
@@ -156,4 +156,61 @@ export async function finishDraft(userId: string, id: string, action: 'save' | '
     await tx.update(mcpDrafts).set({ committedAt: now, transactionId: transaction.id }).where(eq(mcpDrafts.id, id));
     return status({ ...row, transactionId: transaction.id }, true);
   });
+}
+
+const connectionFields = {
+  id: mcpConnections.id, label: mcpConnections.label, createdAt: mcpConnections.createdAt,
+  canReadHistory: mcpConnections.canReadHistory, canDraft: mcpConnections.canDraft,
+  expiresAt: mcpConnections.expiresAt, revokedAt: mcpConnections.revokedAt,
+};
+export async function listRemoteConnections(userId: string) {
+  return db.select(connectionFields).from(mcpConnections)
+    .where(and(eq(mcpConnections.userId, userId), eq(mcpConnections.remote, true)))
+    .orderBy(desc(mcpConnections.createdAt)).limit(50);
+}
+
+export async function issueRemoteConnection(userId: string, input: {
+  label: string; canReadHistory: boolean; canDraft: boolean;
+}) {
+  return db.transaction(async (tx) => {
+    const [owner] = await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for('update');
+    if (!owner) throw new UnauthorizedError();
+    const now = new Date();
+    const ownerRemote = and(eq(mcpConnections.userId, userId), eq(mcpConnections.remote, true));
+    const [active] = await tx.select({ total: count() }).from(mcpConnections).where(and(
+      ownerRemote, isNull(mcpConnections.revokedAt), gt(mcpConnections.expiresAt, now)));
+    if ((active?.total ?? 0) >= 5) throw new ConflictError('Maksimal 5 koneksi aktif. Cabut salah satu sebelum membuat yang baru.');
+    const [recent] = await tx.select({ total: count() }).from(mcpConnections).where(and(
+      ownerRemote, gt(mcpConnections.createdAt, new Date(now.getTime() - 60 * minute))));
+    if ((recent?.total ?? 0) >= 10) throw new AppError('Batas pembuatan token tercapai. Coba lagi nanti.', 429);
+    const token = 'gfm_' + randomBytes(32).toString('hex');
+    const [connection] = await tx.insert(mcpConnections).values({
+      ...input, userId, remote: true, tokenHash: hashToken(token),
+      expiresAt: new Date(now.getTime() + 30 * 24 * 60 * minute),
+    }).returning(connectionFields);
+    return { ...connection!, token };
+  });
+}
+
+export async function revokeRemoteConnection(userId: string, id: string) {
+  const owner = and(eq(mcpConnections.id, id), eq(mcpConnections.userId, userId), eq(mcpConnections.remote, true));
+  const [updated] = await db.update(mcpConnections).set({ revokedAt: new Date() })
+    .where(and(owner, isNull(mcpConnections.revokedAt))).returning(connectionFields);
+  if (updated) return updated;
+  const [existing] = await db.select(connectionFields).from(mcpConnections).where(owner).limit(1);
+  if (!existing) throw new NotFoundError('Connection');
+  return existing;
+}
+
+export async function listPendingDrafts(userId: string) {
+  const rows = await db.select({ draft: mcpDrafts })
+    .from(mcpDrafts).innerJoin(mcpConnections, eq(mcpDrafts.connectionId, mcpConnections.id))
+    .where(and(eq(mcpDrafts.userId, userId), isNull(mcpDrafts.transactionId), isNull(mcpDrafts.cancelledAt),
+      gt(mcpDrafts.expiresAt, new Date()), isNull(mcpConnections.revokedAt), eq(mcpConnections.canDraft, true)))
+    .orderBy(desc(mcpDrafts.expiresAt), desc(mcpDrafts.id)).limit(101);
+  return { drafts: rows.slice(0, 100).map(({ draft }) => ({
+    id: draft.id, type: draft.input.type, amount: draft.input.amount, transactionDate: draft.input.transactionDate,
+    currency: draft.currency, walletName: draft.walletName, categoryName: draft.categoryName,
+    expiresAt: draft.expiresAt.toISOString(),
+  })), truncated: rows.length > 100 };
 }

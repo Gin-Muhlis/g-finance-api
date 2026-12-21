@@ -13,12 +13,15 @@ export interface DraftInput {
 export const mcpConnections = pgTable('mcp_connections', {
   id: uuid('id').primaryKey().defaultRandom(),
   userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  label: varchar('label', { length: 60 }).notNull().default('Pilot lokal'),
+  remote: boolean('remote').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   tokenHash: varchar('token_hash', { length: 64 }).notNull().unique(),
   canReadHistory: boolean('can_read_history').notNull().default(false),
   canDraft: boolean('can_draft').notNull().default(false),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
-});
+}, (table) => [index('idx_mcp_connections_user').on(table.userId, table.remote)]);
 
 export const mcpDrafts = pgTable('mcp_drafts', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -33,4 +36,7 @@ export const mcpDrafts = pgTable('mcp_drafts', {
   transactionId: uuid('transaction_id'),
   committedAt: timestamp('committed_at', { withTimezone: true }),
   cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
-}, (table) => [index('idx_mcp_drafts_expiry').on(table.expiresAt)]);
+}, (table) => [
+  index('idx_mcp_drafts_expiry').on(table.expiresAt),
+  index('idx_mcp_drafts_owner_expiry').on(table.userId, table.expiresAt),
+]);

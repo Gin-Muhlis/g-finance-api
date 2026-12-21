@@ -13,7 +13,8 @@
     "db:seed": "bun run src/db/seed.ts",
     "mcp:stdio": "bun run src/modules/mcp/stdio.ts",
     "mcp:manage": "bun run src/modules/mcp/manage.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "db:migrate:deploy": "bun run src/db/migrate.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",
